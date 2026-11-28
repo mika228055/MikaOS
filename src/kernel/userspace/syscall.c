@@ -1920,6 +1920,41 @@ static int sys_capget(uint32_t uhdr, uint32_t udata)
 
 int sys_signalfd4(int fd, const struct ksigset *umask, uint32_t size, uint32_t flags);
 
+static int sys_close_range(uint32_t first, uint32_t last, uint32_t flags)
+{
+    if (flags & ~6u) return -EINVAL;                               // CLOSE_RANGE_UNSHARE (2) | CLOSE_RANGE_CLOEXEC (4)
+    if (first > last) return -EINVAL;
+    if ((flags & 2) && current->files->refs > 1) {                 // UNSHARE: give this task a private copy of the table first
+        struct files *n = files_fork(current->files);
+        if (!n) return -ENOMEM;
+        files_put(current->files);
+        current->files = n;
+    }
+    for (uint32_t fd = first; fd < MAX_FDS && fd <= last; fd++) {
+        if (!current->files->fds[fd]) continue;
+        if (flags & 4) CLOEXEC_SET(current, fd);
+        else sys_close(fd);
+    }
+    return 0;
+}
+
+static int sys_preadv(uint32_t fd, const struct iovec *iov, uint32_t cnt, uint32_t lo, uint32_t hi, int write)
+{
+    if (cnt > 1024) return -EINVAL;
+    if (!ok_r(iov, cnt * sizeof *iov)) return -EFAULT;
+    if (hi || (int32_t)lo < 0) return -EINVAL;                     // files are < 2 GiB here
+    int total = 0;
+    uint32_t pos = lo;
+    for (uint32_t i = 0; i < cnt; i++) {
+        int r = write ? sys_pwrite64(fd, (const void *)iov[i].base, iov[i].len, pos, 0)
+                      : sys_pread64(fd, (void *)iov[i].base, iov[i].len, pos, 0);
+        if (r < 0) return total ? total : r;
+        total += r; pos += (uint32_t)r;
+        if ((uint32_t)r < iov[i].len) break;                       // short transfer: stop
+    }
+    return total;
+}
+
 /* ---------- dispatcher (Linux i386 numbers) ---------- */
 
 void syscall_handler(struct regs *r)
@@ -2154,6 +2189,17 @@ void syscall_handler(struct regs *r)
     case 396: ret = sys_shmctl_d((int)a, (int)b, c); break;
     case 397: ret = sys_shmat_d((int)a, b, (int)c); break;
     case 398: ret = sys_shmdt_d(a); break;          // membarrier// futex: no threads yet
+
+    case 436: ret = sys_close_range(a, b, c); break;
+    case 180: ret = sys_pread64(a, (void *)b, c, d, e); break;                           // pread64
+    case 333: ret = sys_preadv(a, (const struct iovec *)b, c, d, e, 0); break;           // preadv
+    case 334: ret = sys_preadv(a, (const struct iovec *)b, c, d, e, 1); break;           // pwritev
+    case 378: ret = (d == 0xFFFFFFFFu && e == 0xFFFFFFFFu)                               // preadv2: offset -1 means "current position"
+                  ? sys_readv(a, (const struct iovec *)b, c)
+                  : sys_preadv(a, (const struct iovec *)b, c, d, e, 0); break;
+    case 379: ret = (d == 0xFFFFFFFFu && e == 0xFFFFFFFFu)                               // pwritev2 (the RWF_* flags in ebp are ignored)
+                  ? sys_writev(a, (const struct iovec *)b, c)
+                  : sys_preadv(a, (const struct iovec *)b, c, d, e, 1); break;
 
     default:
 #if LOG_UNIMPLEMENTED

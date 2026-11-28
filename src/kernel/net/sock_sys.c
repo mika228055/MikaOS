@@ -200,9 +200,8 @@ int sys_socket(int domain, int type, int proto)
 {
     int base = type & 0xF, flags = type & ~0xF;
     struct socket *s;
-    if (domain == AF_UNIX) {
-        if (base != SOCK_STREAM || proto != 0) return -EPROTONOSUPPORT;     // datagram Unix sockets: not yet
-        else if ((base != SOCK_STREAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;     // 5 = SOCK_SEQPACKET, served as a stream
+        if (domain == AF_UNIX) {
+        if ((base != SOCK_STREAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;   // 5 = SOCK_SEQPACKET, served as a stream
         struct socket *us = unix_socket_new();
         if (!us) return -ENOMEM;
         struct file *uf = file_alloc(F_SOCKET);
@@ -317,8 +316,7 @@ static int sys_socketpair(int domain, int type, int proto, int *usv)
 {
     int base = type & 0xF, flags = type & ~0xF;
     if (domain != AF_UNIX) return -EAFNOSUPPORT;
-    if (base != SOCK_STREAM || proto != 0) return -EPROTONOSUPPORT;
-    if ((base != SOCK_STREAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;     // 5 = SOCK_SEQPACKET, served as a stream
+    if ((base != SOCK_STREAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;
     if (!uok_w(usv, 8)) return -EFAULT;
 
     struct socket *a, *b;
