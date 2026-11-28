@@ -168,12 +168,23 @@ int vfs_walk_ex(struct inode *start, const char *start_path, const char *path, i
     struct mntns *ns = cur_ns();
     if (ns->root < 0) return -ENOENT;
     int sm = ns->root;
-    if (start_path[0]) {                                   // which mount is the start directory in? Re-walk its path to find out
+    if (start_path[0]) {
         struct inode *t, *rt = inode_get(ns->m[ns->root].root);
-        int r = walk(ns, rt, ns->root, "", start_path, 1, &t, 0, 0, &sm);
+        int rr = walk(ns, rt, ns->root, "", start_path, 1, &t, 0, 0, &sm);
         iput(rt);
-        if (r < 0) return r;
-        iput(t);
+        if (rr == 0 && inode_same(t, start)) {
+            iput(t);
+        } else {                                       // the recorded path is stale (pivot_root, or a mount changed)
+            if (rr == 0) iput(t);
+            sm = -1;
+            for (int i = 0; i < MAXMNT; i++)
+                if (ns->m[i].used && ns->m[i].root->sb == start->sb) {
+                    sm = i;
+                    if (inode_same(ns->m[i].root, start)) break;           // prefer the mount whose root IS this directory
+                }
+            if (sm < 0) return -ENOENT;
+            start_path = "";                           // the string is wrong, so don't build the result path from it
+        }
     }
     return walk(ns, start, sm, start_path, path, follow_last, out, phys, physmax, mnt_out);
 }

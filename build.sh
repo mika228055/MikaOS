@@ -14,7 +14,7 @@ compile_userprogram() {
 
 compile_userprogram "init"
 sudo mount -v disk.img ./mnt
-cp -v init.elf ./mnt/init
+sudo cp -v init.elf ./mnt/init
 sudo umount -v ./mnt
 make
 make run
