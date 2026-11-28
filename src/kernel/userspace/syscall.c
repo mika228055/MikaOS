@@ -1048,13 +1048,10 @@ static int sys_alarm(uint32_t sec)
     return (int)left;
 }
 
-static int do_open(int dirfd, const char *upath, uint32_t flags, uint32_t mode)
+static int do_open_k(int dirfd, const char *raw, uint32_t flags, uint32_t mode)
 {
-    char raw[PATH_MAX];
     struct inode *in = 0;
-    int r = strncpy_from_user(raw, upath, PATH_MAX);
-    if (r < 0)  return r;
-    if (r == 0) return -ENOENT;
+    int r;
 
     char phys[PATH_MAX];
     int have_phys = 1;
@@ -1120,15 +1117,34 @@ static int do_open(int dirfd, const char *upath, uint32_t flags, uint32_t mode)
     return fd;
 }
 
+static int do_open(int dirfd, const char *upath, uint32_t flags, uint32_t mode)
+{
+    char raw[PATH_MAX];
+    int r = strncpy_from_user(raw, upath, PATH_MAX);
+    if (r < 0)  return r;
+    if (r == 0) return -ENOENT;
+    return do_open_k(dirfd, raw, flags, mode);
+}
+
 static int sys_openat2(int dirfd, const char *path, const uint32_t *how, uint32_t size)
 {
     if (size < 24) return -EINVAL;                                // struct open_how { u64 flags, mode, resolve }
     if (!ok_r(how, 24)) return -EFAULT;
     if (how[1] || how[3] || how[5]) return -EINVAL;               // high words must be zero
     if (how[4] & ~0x3Fu) return -EINVAL;                          // unknown RESOLVE_* bits
-    return do_open(dirfd, path, how[0], how[2]);                  // RESOLVE_* are accepted but not enforced
-}
 
+    char raw[PATH_MAX];
+    int r = strncpy_from_user(raw, path, PATH_MAX);
+    if (r < 0)  return r;
+    if (r == 0) return -ENOENT;
+
+    const char *p = raw;
+    if (how[4] & 0x10) {                                          // RESOLVE_IN_ROOT: dirfd is the root of this lookup
+        while (*p == '/') p++;                                    // "/usr" means "usr, under dirfd"
+        if (!*p) p = ".";
+    }
+    return do_open_k(dirfd, p, how[0], how[2]);                   // NO_SYMLINKS, BENEATH, NO_XDEV and the rest: accepted, not enforced
+}
 static int traced_open(int dirfd, const char *upath, uint32_t flags, uint32_t mode)
 {
     int r = do_open(dirfd, upath, flags, mode);
