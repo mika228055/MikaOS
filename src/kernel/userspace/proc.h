@@ -48,6 +48,7 @@ struct vma {
     struct vma   *next;
     uint32_t      start, end;       // page aligned, [start, end)
     uint32_t      flags;            // PG_USER | PG_RW as from prot_flags(); 0 = PROT_NONE
+    char path[48];
     struct shobj *shm;
     struct inode *file;             // NULL = anonymous (zero-filled)
     uint32_t      off;              // file offset of `start`
@@ -133,6 +134,7 @@ int  proc_fork(struct regs *r);
 int proc_fork_ns(struct regs *r, uint32_t flags, uint32_t stack);   
 int proc_ns_setup(struct process *p, uint32_t flags);
 int  proc_wait4(int pid, int *status, int options);
+void vma_set_path(struct vma *v, const char *p);
 int  proc_kill_pid(int pid, int sig);
 void proc_sleep_ticks(uint32_t t);
 void proc_exit(int code) __attribute__((noreturn));

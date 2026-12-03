@@ -1,5 +1,6 @@
 #include "mem/kheap.h"
 #include "mem/vmm.h"
+#include "ksym.h"
 #include "term/term.h"                 // adjust include paths to your tree
 
 #define MAGIC_USED     0xA110CA7Eu
@@ -19,8 +20,7 @@ static uint32_t heap_end = KHEAP_START;
 
 static void heap_panic(const char *msg, void *p)
 {
-    print("\n*** KERNEL HEAP: %s (ptr=%X) ***\n", msg, (uint32_t)p);
-    for (;;) asm volatile("cli; hlt");
+    kpanic("KERNEL HEAP: %s (ptr=%X)", msg, (uint32_t)p);
 }
 
 static void merge_with_next(struct block *b)

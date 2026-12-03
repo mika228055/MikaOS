@@ -59,3 +59,10 @@ uint32_t unix_get_name(struct socket *s, int want_peer, char *out);
 int  unix_connected(struct socket *s);
 int  unix_is_listening(struct socket *s);
 void unix_peer_pid(struct socket *s, uint32_t *pid);
+
+struct socket *netlink_socket_new(void);
+int netlink_bind(struct socket *s, uint32_t pid);
+uint32_t netlink_pid(struct socket *s);
+uint32_t netlink_poll(struct socket *s);
+int netlink_send(struct socket *s, const void *buf, uint32_t n);
+int netlink_recv(struct socket *s, void *buf, uint32_t n);

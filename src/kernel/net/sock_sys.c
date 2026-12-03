@@ -35,6 +35,9 @@ _Static_assert(sizeof(struct sockaddr_in) == 16, "sockaddr_in");
 #define MSG_WAITALL    0x100
 #define MSG_NOSIGNAL   0x4000
 
+#define AF_NETLINK 16
+static inline int is_stream(const struct socket *s) { return s->kind == 2 || s->kind == 3; }
+
 struct msghdr32 { uint32_t name, namelen, iov, iovlen, control, controllen, flags; };
 struct kiovec   { uint32_t base, len; };
 _Static_assert(sizeof(struct msghdr32) == 28, "msghdr layout");
@@ -68,6 +71,7 @@ static void sock_destroy(struct socket *s)
 {
     if (s->kind == 3)      { unix_close(s); kfree(s); }
     else if (s->kind == 2) { tcp_close(s);  kfree(s); }
+    else if (s->kind == 4) kfree(s);
     else                   udp_close(s);
 }
 
@@ -113,13 +117,15 @@ static int sock_read(struct file *f, void *buf, uint32_t n)
 {
     struct socket *s = f->priv;
     int nb = (f->flags & O_NONBLOCK) != 0;
-    return s->kind >= 2 ? stream_recv(s, buf, n, nb) : udp_recv(s, buf, n, 0, 0, nb);
+    if (s->kind == 4) return netlink_recv(s, buf, n);
+    return is_stream(s) ? stream_recv(s, buf, n, nb) : udp_recv(s, buf, n, 0, 0, nb);
 }
 
 static int sock_write(struct file *f, const void *buf, uint32_t n)
 {
     struct socket *s = f->priv;
-    if (s->kind >= 2) return stream_send(s, buf, n, (f->flags & O_NONBLOCK) != 0, 0);
+    if (s->kind == 4) return netlink_send(s, buf, n);
+    if (is_stream(s)) return stream_send(s, buf, n, (f->flags & O_NONBLOCK) != 0, 0);
     if (!s->connected) return -EDESTADDRREQ;
     return udp_sendto(s, s->raddr, s->rport, buf, n);
 }
@@ -131,7 +137,46 @@ static uint32_t sock_poll(struct file *f)
     struct socket *s = f->priv;
     if (s->kind == 2) return tcp_poll_mask(s);
     if (s->kind == 3) return unix_poll_mask(s);
+    if (s->kind == 4) return netlink_poll(s);
     return POLLOUT | (s->qcount ? POLLIN : 0) | (s->err ? POLLERR : 0);
+}
+
+static int if_index_of(const char *n)
+{
+    if (n[0] == 'l' && n[1] == 'o' && !n[2]) return 1;
+    if (n[0] == 'e' && n[1] == 't' && n[2] == 'h' && n[3] == '0' && !n[4]) return 2;
+    return 0;
+}
+
+static int if_ioctl(uint32_t cmd, uint32_t arg)                 // struct ifreq: 16 bytes of name, then a 16-byte union
+{
+    if (!uok_r((void *)arg, 32) || !uok_w((void *)arg, 32)) return -EFAULT;
+    char *name = (char *)arg;
+    uint32_t *u = (uint32_t *)(name + 16);
+    if (cmd == 0x8910) {                                        // SIOCGIFNAME: index -> name
+        int i = (int)u[0];
+        if (i != 1 && i != 2) return -ENODEV;
+        nzero(name, 16);
+        ncopy(name, i == 1 ? "lo" : "eth0", i == 1 ? 3 : 5);
+        return 0;
+    }
+    char nm[17];
+    ncopy(nm, name, 16); nm[16] = 0;
+    int idx = if_index_of(nm);
+    if (!idx) return -ENODEV;
+    switch (cmd) {
+    case 0x8933: u[0] = (uint32_t)idx; return 0;                                 // SIOCGIFINDEX
+    case 0x8913: nzero(u, 16); *(uint16_t *)u = idx == 1 ? 0x49 : 0x1043; return 0;   // SIOCGIFFLAGS: UP|RUNNING|LOOPBACK, or UP|BROADCAST|RUNNING|MULTICAST
+    case 0x8914: return 0;                                                       // SIOCSIFFLAGS: accepted
+    case 0x8921: u[0] = idx == 1 ? 65536 : 1500; return 0;                       // SIOCGIFMTU
+    case 0x8915: {                                                               // SIOCGIFADDR
+        nzero(u, 16);
+        ((uint16_t *)u)[0] = AF_INET;
+        put_ip((uint8_t *)u + 4, idx == 1 ? 0x7F000001u : netcfg.ip);
+        return 0;
+    }
+    }
+    return -EOPNOTSUPP;
 }
 
 static int sock_ioctl(struct file *f, uint32_t cmd, uint32_t arg)
@@ -149,6 +194,7 @@ static int sock_ioctl(struct file *f, uint32_t cmd, uint32_t arg)
         if (*(int *)arg) f->flags |= O_NONBLOCK; else f->flags &= ~(uint32_t)O_NONBLOCK;
         return 0;
     }
+    if (cmd >= 0x8910 && cmd <= 0x8933) return if_ioctl(cmd, arg);
     return -ENOTTY;
 }
 
@@ -200,8 +246,11 @@ int sys_socket(int domain, int type, int proto)
 {
     int base = type & 0xF, flags = type & ~0xF;
     struct socket *s;
-        if (domain == AF_UNIX) {
-        if ((base != SOCK_STREAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;   // 5 = SOCK_SEQPACKET, served as a stream
+    if (domain == AF_UNIX) {
+        if ((base != SOCK_STREAM && base != SOCK_DGRAM && base != 5) || proto != 0) {
+            print("[%s: unix socket type %X proto %d refused]\n", current->name, (uint32_t)type, proto);
+            return -EPROTONOSUPPORT;                       // DGRAM and SEQPACKET are served as streams
+        }
         struct socket *us = unix_socket_new();
         if (!us) return -ENOMEM;
         struct file *uf = file_alloc(F_SOCKET);
@@ -210,6 +259,17 @@ int sys_socket(int domain, int type, int proto)
         int ufd = fd_alloc(uf, 0, (flags & O_CLOEXEC) != 0);
         if (ufd < 0) file_put(uf);
         return ufd;
+    }
+    if (domain == AF_NETLINK) {
+        if (proto != 0 || (base != 2 && base != 3)) return -EPROTONOSUPPORT;     // NETLINK_ROUTE only
+        struct socket *ns = netlink_socket_new();
+        if (!ns) return -ENOMEM;
+        struct file *nf = file_alloc(F_SOCKET);
+        if (!nf) { sock_destroy(ns); return -ENOMEM; }
+        nf->ops = &sock_ops; nf->priv = ns; nf->flags = 2 | (flags & O_NONBLOCK);
+        int nfd = fd_alloc(nf, 0, (flags & O_CLOEXEC) != 0);
+        if (nfd < 0) file_put(nf);
+        return nfd;
     }
     if (base == SOCK_DGRAM)       { if (proto != 0 && proto != 17) return -EPROTONOSUPPORT; s = udp_socket_new(); }
     else if (base == SOCK_STREAM) { if (proto != 0 && proto != 6)  return -EPROTONOSUPPORT; s = tcp_socket_new(); }
@@ -231,6 +291,11 @@ static int sys_bind(int fd, const void *uaddr, uint32_t len)
     int err; uint32_t ip; uint16_t port;
     struct socket *s = get_sock(fd, 0, &err);
     if (!s) return err;
+    if (s->kind == 4) {
+        if (len < 12) return -EINVAL;
+        if (!uok_r(uaddr, 12)) return -EFAULT;
+        return netlink_bind(s, ((const uint32_t *)uaddr)[1]);
+    }
     if (s->kind == 3) {
         char path[110]; uint32_t pl; int abs;
         if ((err = get_unix_addr(uaddr, len, path, &pl, &abs)) < 0) return err;
@@ -275,6 +340,7 @@ static int sys_connect(int fd, const void *uaddr, uint32_t len)
         iput(in);
         return unix_connect_fs(s, sb, ino, nb);
     }
+    if (s->kind == 4) return 0;
     if (len >= 2 && uok_r(uaddr, 2) && *(const uint16_t *)uaddr == 0) { s->connected = 0; s->raddr = 0; s->rport = 0; return 0; }
     if ((err = get_addr(uaddr, len, &ip, &port)) < 0) return err;
     if (s->lport == 0 && (err = udp_bind(s, 0, 0)) < 0) return err;
@@ -289,7 +355,8 @@ static int sys_sendto(int fd, const void *buf, uint32_t len, uint32_t flags, con
     struct socket *s = get_sock(fd, &f, &err);
     if (!s) return err;
     if (!uok_r(buf, len)) return -EFAULT;
-    if (s->kind >= 2) return stream_send(s, buf, len, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT), (flags & MSG_NOSIGNAL) != 0);
+    if (s->kind == 4) return netlink_send(s, buf, len);
+    if (is_stream(s)) return stream_send(s, buf, len, (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT), (flags & MSG_NOSIGNAL) != 0);
     if (uaddr) { if ((err = get_addr(uaddr, alen, &ip, &port)) < 0) return err; }
     else if (s->connected) { ip = s->raddr; port = s->rport; }
     else return -EDESTADDRREQ;
@@ -306,6 +373,14 @@ static int sys_recvfrom(int fd, void *buf, uint32_t len, uint32_t flags, void *u
     uint32_t src = 0; uint16_t sport = 0;
     int r;
     if (s->kind == 2) { uint32_t la; uint16_t lp; r = tcp_recv(s, buf, len, nb); tcp_addrs(s, &la, &lp, &src, &sport); }
+    if (s->kind == 4) {
+        r = netlink_recv(s, buf, len);
+        if (r >= 0 && uaddr && ualen && uok_w(ualen, 4) && *ualen >= 12 && uok_w(uaddr, 12)) {
+            uint32_t sa[3] = { AF_NETLINK, 0, 0 };           // family, kernel pid 0, no groups
+            ncopy(uaddr, sa, 12); *ualen = 12;
+        }
+        return r;
+    }
     else if (s->kind == 3) { r = unix_recv(s, buf, len, nb); if (r >= 0 && uaddr && ualen) put_unix_name(uaddr, ualen, s, 1); return r; }
     else r = udp_recv(s, buf, len, &src, &sport, nb);
     if (r >= 0 && (err = put_addr(uaddr, ualen, src, sport)) < 0) return err;
@@ -316,7 +391,8 @@ static int sys_socketpair(int domain, int type, int proto, int *usv)
 {
     int base = type & 0xF, flags = type & ~0xF;
     if (domain != AF_UNIX) return -EAFNOSUPPORT;
-    if ((base != SOCK_STREAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;
+     if (domain != AF_UNIX) return -EAFNOSUPPORT;
+    if ((base != SOCK_STREAM && base != SOCK_DGRAM && base != 5) || proto != 0) return -EPROTONOSUPPORT;
     if (!uok_w(usv, 8)) return -EFAULT;
 
     struct socket *a, *b;
@@ -371,6 +447,14 @@ static int sys_getsockname(int fd, void *uaddr, uint32_t *ualen)
     int err; uint32_t la, ra; uint16_t lp, rp;
     struct socket *s = get_sock(fd, 0, &err);
     if (!s) return err;
+        if (s->kind == 4) {
+        if (!uaddr) return 0;
+        if (!ualen || !uok_w(ualen, 4) || !uok_r(ualen, 4) || !uok_w(uaddr, 12)) return -EFAULT;
+        uint32_t sa[3] = { AF_NETLINK, netlink_pid(s), 0 };
+        uint32_t n = *ualen < 12 ? *ualen : 12;
+        ncopy(uaddr, sa, n); *ualen = 12;
+        return 0;
+    }
     if (s->kind == 3) return put_unix_name(uaddr, ualen, s, 0);
     if (s->kind == 2) { tcp_addrs(s, &la, &lp, &ra, &rp); return put_addr(uaddr, ualen, lp ? la : 0, lp); }
     return put_addr(uaddr, ualen, s->lport ? (s->laddr ? s->laddr : netcfg.ip) : 0, s->lport);
@@ -450,8 +534,9 @@ static int sys_sendmsg(int fd, const void *umsg, uint32_t flags)
     int err; uint32_t ip; uint16_t port;
     struct socket *s = get_sock(fd, &f, &err);
     if (!s) return err;
+    if (s->kind == 4) return -EOPNOTSUPP;
     if ((err = load_msg(umsg, &m)) < 0) return err;
-    if (s->kind >= 2) {
+    if (is_stream(s)) {
         const struct kiovec *iv = (const struct kiovec *)m.iov;
         int total = 0;
         for (uint32_t i = 0; i < m.iovlen; i++) {
@@ -485,8 +570,8 @@ static int sys_recvmsg(int fd, void *umsg, uint32_t flags)
     struct file *f;
     int err;
     struct socket *s = get_sock(fd, &f, &err);
-    if (!s) return err;
-    if (flags & MSG_ERRQUEUE) return -EAGAIN;                // musl asks for queued ICMP errors: there are none
+    if (!s) return err;    if (flags & MSG_ERRQUEUE) return -EAGAIN;                // musl asks for queued ICMP errors: there are none
+    if (s->kind == 4) return -EOPNOTSUPP;
     if ((err = load_msg(umsg, &m)) < 0) return err;
     if (!uok_w(umsg, sizeof m)) return -EFAULT;
 
@@ -498,7 +583,7 @@ static int sys_recvmsg(int fd, void *umsg, uint32_t flags)
     }
     if (m.name && m.namelen && !uok_w((void *)m.name, m.namelen < 16 ? m.namelen : 16)) return -EFAULT;
 
-    if (s->kind >= 2) {
+    if (is_stream(s)) {
         int total = 0;
         for (uint32_t i = 0; i < m.iovlen; i++) {
             int r = stream_recv(s, (void *)iov[i].base, iov[i].len, total > 0 || (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT));

@@ -8,7 +8,7 @@ static inline uint8_t inb(uint16_t p) { uint8_t v; asm volatile("inb %1, %0" : "
 static const char normal[]  = "\0\033" "1234567890-=\b\t" "qwertyuiop[]\n\0" "asdfghjkl;'`" "\0\\zxcvbnm,./\0*\0 ";
 static const char shifted[] = "\0\033" "!@#$%^&*()_+\b\t" "QWERTYUIOP{}\n\0" "ASDFGHJKL:\"~" "\0|ZXCVBNM<>?\0*\0 ";
 
-static int shift, ctrl, alt, caps, ext;
+static int shift, ctrl, alt, caps, ext
 
 static void kbd_handler(struct regs *r)
 {

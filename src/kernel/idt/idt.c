@@ -3,6 +3,8 @@
 #include "mem/pmm.h"
 #include "userspace/ksignal.h"
 #include "term/term.h"
+#include "term/printf.h"
+#include "ksym.h"
 #include "userspace/proc.h"      // print(); adjust the path to your tree
 
 struct idt_entry {
@@ -17,7 +19,7 @@ struct idt_ptr { uint16_t limit; uint32_t base; } __attribute__((packed));
 
 static struct idt_entry idt[256];
 static isr_t handlers[256];
-
+ 
 extern uint32_t isr_stub_table[48];
 extern void isr128(void);
 
@@ -40,19 +42,6 @@ static int exc_signal(uint32_t n)       // map CPU exceptions to Linux signal nu
     case 1: case 3:           return 5;   // SIGTRAP
     default:                  return 11;  // SIGSEGV
     }
-}
-
-static void backtrace(uint32_t ebp)
-{
-    print("call chain:");
-    for (int i = 0; i < 10; i++) {
-        if (ebp < 0xC0000000u || ebp >= 0xD0000000u || (ebp & 3)) break;   // must look like a kernel stack address
-        uint32_t *fp = (uint32_t *)ebp;
-        print(" %X", fp[1]);                                                // return address of this frame
-        if (fp[0] <= ebp) break;
-        ebp = fp[0];
-    }
-    print("\n");
 }
 
 static void idt_set(int n, uint32_t base, uint8_t flags)
@@ -108,13 +97,19 @@ static const char *exc_names[32] = {
 
 static void panic_dump(struct regs *r)
 {
-    term_set_graphics(0);
-    print("\n*** EXCEPTION %u: %s ***\n", r->int_no, r->int_no < 32 ? exc_names[r->int_no] : "?");
-    print("err=%X eip=%X cs=%X eflags=%X\n", r->err_code, r->eip, r->cs, r->eflags);
-    print("eax=%X ebx=%X ecx=%X edx=%X\n", r->eax, r->ebx, r->ecx, r->edx);
-    print("esi=%X edi=%X ebp=%X\n", r->esi, r->edi, r->ebp);
-    if (r->int_no == 14) { uint32_t cr2; asm volatile("mov %%cr2, %0" : "=r"(cr2)); print("cr2=%X\n", cr2); }
-    if (r->cs & 3) print("user esp=%X ss=%X\n", r->useresp, r->ss);
+    term_set_graphics(0);                                    // X may own the screen: the report must be visible
+    char why[200];
+    if (r->int_no == 14) {
+        uint32_t cr2, e = r->err_code;
+        asm volatile("mov %%cr2, %0" : "=r"(cr2));
+        snprintf_(why, sizeof why, "BUG: unable to handle %s at %08X\n#PF: %s access (%s), %s",
+                  cr2 < 4096 ? "kernel NULL pointer dereference" : cr2 < USER_TOP ? "page fault on a user address" : "kernel paging request",
+                  cr2, (e & 16) ? "instruction fetch" : (e & 2) ? "write" : "read",
+                  (e & 1) ? "protection violation" : "page not present", (e & 4) ? "user mode" : "supervisor mode");
+    } else {
+        snprintf_(why, sizeof why, "kernel exception: %s", r->int_no < 32 ? exc_names[r->int_no] : "?");
+    }
+    crash_kernel_report(r, why);
     for (;;) asm volatile("cli; hlt");
 }
 
@@ -140,7 +135,6 @@ void page_fault_handler(struct regs *r)
         if (!(e & 1) && stack_grow(r, cr2)) return;                // just below the stack: grow it
         if (!(e & 1) && cr2 < USER_TOP && vma_fault(cr2, (e & 2) != 0))
             return;                                                // lazily mapped page: retry the instruction
-        backtrace(r->ebp);
 
         print("\n*** PAGE FAULT ***\n");
         print("address=%X eip=%X err=%X\n", cr2, r->eip, e);
@@ -150,6 +144,9 @@ void page_fault_handler(struct regs *r)
           (e & 4) ? "user mode" : "kernel mode",
           (e & 8) ? ", reserved bit set" : "",
           (e & 16) ? ", instruction fetch" : "");
+        
+        crash_user_report(r, cr2);
+        sig_force(SIGSEGV, (e & 1) ? 2 : 1, cr2);
         sig_force(SIGSEGV, (e & 1) ? 2 : 1, cr2);
         return;
     } else if (r->int_no < 32) {
@@ -169,8 +166,8 @@ void isr_handler(struct regs *r)
     }
     if (handlers[r->int_no]) {
         handlers[r->int_no](r);
-     } else if (r->int_no < 32) {
-        if (r->cs & 3) sig_force(exc_signal(r->int_no), 1, r->eip);
+    } else if (r->int_no < 32) {
+        if (r->cs & 3) { crash_user_report(r, 0); sig_force(exc_signal(r->int_no), 1, r->eip); }
         else panic_dump(r);
     }
 

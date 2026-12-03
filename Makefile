@@ -12,7 +12,10 @@ OBJ = $(patsubst src/kernel/%.c, obj/kernel/%.o,$(SRC_C)) \
       $(patsubst src/kernel/%.s, obj/kernel/%.o,$(SRC_KERNELASM)) \
       $(patsubst src/boot/%.s, obj/boot/%.o,$(SRC_ASM))
 
-CFLAGS = -m32 -ffreestanding -Wall -Wextra -nostdlib -fno-pie -I src/kernel/ -std=gnu17 -fno-stack-protector -DPRINTF_DISABLE_SUPPORT_LONG_LONG -DPRINTF_DISABLE_SUPPORT_FLOAT -DPRINTF_DISABLE_SUPPORT_EXPONENTIAL
+CFLAGS = -m32 -g -fno-omit-frame-pointer -ffreestanding -Wall -Wextra -nostdlib -fno-pie -I src/kernel/ -std=gnu17 -fno-stack-protector -DPRINTF_DISABLE_SUPPORT_LONG_LONG -DPRINTF_DISABLE_SUPPORT_FLOAT -DPRINTF_DISABLE_SUPPORT_EXPONENTIAL
+
+.DELETE_ON_ERROR:
+.PHONY: all clean run check-ksyms
 
 all: kernel.bin
 
@@ -28,13 +31,31 @@ obj/kernel/%.o: src/kernel/%.s
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $< -o $@
 
-kernel.bin: $(OBJ)
+# pass 1: link with an empty symbol table, only to learn where every function ended up
+obj/ksyms_stub.o: tools/ksyms_stub.c
+	@mkdir -p obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+kernel.pass1.elf: $(OBJ) obj/ksyms_stub.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
+# turn pass 1's symbols into a C file, then compile it
+obj/ksyms.c: kernel.pass1.elf tools/gen_ksyms.sh
+	sh tools/gen_ksyms.sh $< > $@
+
+obj/ksyms.o: obj/ksyms.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# pass 2: the real kernel, with the real table
+kernel.bin: $(OBJ) obj/ksyms.o
+	$(LD) $(LDFLAGS) -o $@ $^
+
+# optional sanity check: the table must describe the final image exactly (prints nothing if it does)
+check-ksyms: kernel.bin
+	sh tools/gen_ksyms.sh kernel.bin | diff -q - obj/ksyms.c
+
 clean:
-	rm -r kernel.bin
-	rm -r obj/*
-	rm -r mikaos.iso
+	rm -rf kernel.bin kernel.pass1.elf obj mikaos.iso
 
 run:
 	cp -r kernel.bin iso/boot/

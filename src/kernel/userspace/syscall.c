@@ -921,6 +921,7 @@ static int sys_mmap2(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags,
     }
 
     int r = vma_add(current->mm, va, va + len, prot_flags(prot), obj ? 0 : (f ? f->inode : 0), pgoff * PAGE_SIZE, obj);
+    if (r >= 0 && f && f->path && !obj) vma_set_path(current->mm->vmas, f->path);
     if (own) shobj_put(obj);                                                   // the vma holds its own reference now
     return r < 0 ? -ENOMEM : (int)va;
 }

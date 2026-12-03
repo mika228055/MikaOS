@@ -13,6 +13,13 @@ struct vma *vma_find(struct mm *m, uint32_t addr)
     return 0;
 }
 
+void vma_set_path(struct vma *v, const char *p)
+{
+    uint32_t l = 0; while (p[l]) l++;
+    if (l > 47) { p += l - 47; l = 47; }                       // keep the tail: the file name matters most
+    for (uint32_t i = 0; i <= l; i++) v->path[i] = p[i];
+}
+
 int vma_add(struct mm *m, uint32_t start, uint32_t end, uint32_t flags, struct inode *file, uint32_t off, struct shobj *shm)
 {
     struct vma *v = kmalloc(sizeof *v);
@@ -21,6 +28,7 @@ int vma_add(struct mm *m, uint32_t start, uint32_t end, uint32_t flags, struct i
     v->file = file ? inode_get(file) : 0;
     v->shm  = shm ? shobj_get(shm) : 0;
     v->next = m->vmas;
+    v->path[0] = 0;
     m->vmas = v;
     return 0;
 }
@@ -34,6 +42,7 @@ static int split(struct vma *v, uint32_t at)             // [start,at) + [at,end
     n->shm  = v->shm ? shobj_get(v->shm) : 0;
     n->off  = (v->file || v->shm) ? v->off + (at - v->start) : 0;
     n->next = v->next;
+    for (int i = 0; i < 48; i++) n->path[i] = v->path[i];
     v->next = n;
     v->end  = at;
     return 0;
@@ -121,7 +130,7 @@ int vma_populate(uint32_t *pd, uint32_t addr, int write)
 int vma_clone(struct mm *dst, struct mm *src)
 {
     for (struct vma *v = src->vmas; v; v = v->next)
-        if (vma_add(dst, v->start, v->end, v->flags, v->file, v->off, v->shm) < 0) { vma_free_all(dst); return -1; }
+        if (vma_add(dst, v->start, v->end, v->flags, v->file, v->off, v->shm) < 0) { vma_free_all(dst); for (int i = 0; i < 48; i++) dst->vmas->path[i] = v->path[i]; return -1; }
     return 0;
 }
 
