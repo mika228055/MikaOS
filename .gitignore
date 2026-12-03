@@ -10,7 +10,7 @@ init.o
 *.elf
 
 ls.*
-
+mnt
 *.iso
 *.pcap
 *.log
